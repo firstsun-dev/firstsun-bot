@@ -23,7 +23,7 @@
 - **不用 ChatGPT 排程巡邏**（排程太多、不好管理；ChatGPT 本人沒有被通知的入口）。
 - **不買 API**。開發/review 都用訂閱制 CLI session（Claude Code、Antigravity、Codex）。因此不用 Vercel AI SDK——它適用於 API structured output；本設計用 zod 驗證 JSON 達到同等格式保證。未來若買 API，schema 可直接沿用。
 - **不做對外服務**。訂閱帳號僅供個人 dev 用途，bot 不對外提供 agent 能力。
-- **不碰 prod**。VM 沒有 prod 憑證，部署走既有 CI/CD，不經過 agent 的手。
+- **不碰 prod**。bot 與 agent session 沒有 prod 憑證，部署走既有 CI/CD，不經過 agent 的手。
 - **不復活舊 harness**。`archive/legacy-harness/` 維持封存；GitHub Projects 降級為純顯示或退役，狀態真相是 stage label。
 
 ---
@@ -36,7 +36,7 @@
 | ChatGPT | 訂閱對話 | 發想、寫 OpenSpec 規格 | 不做 review 通知（做不到）、不巡邏 |
 | GitHub issue | 任務本體與進度 | stage label 狀態、OpenSpec change 路徑指標、blocked 原因；一個需求從生到死一個 issue | 不複製 spec 內容、不是給使用者看的待辦清單 |
 | GitHub PR | 交付與決策 | spec PR（核准）與實作 PR（交付、review、CI）；使用者兩個決策點都在這裡 | 不管理進度（進度看 issue stage） |
-| VM bot | dev VM 上的 Node service | 收 webhook event、派工、維護狀態/額度表/依賴圖、執行控制層規則 | 不產 plan、不自己找事做、沒事件完全安靜 |
+| VM bot | heavendev01（主要開發機）上的服務 | 收 webhook event、派工、維護狀態/額度表/依賴圖、執行控制層規則 | 不產 plan、不自己找事做、沒事件完全安靜 |
 | 開發 worker | Claude Code / Antigravity (agy)，同級 | 照 spec tasks 實作、開 PR、讀 review comment 修正 | 不改 spec、不默默偏離、不碰 prod |
 | Reviewer | Codex（與開發者不同模型） | 對照 spec 逐項核對、結構化意見寫回 PR | 不自己改 code（只給意見） |
 | 大可愛 (Muse) | 盯哨與彙總 | 盯流程狀態、彙總進晨間簡報、達門檻才通知（可 merge / 卡住 / blocked） | 不逐則吵使用者、不新增排程 |
@@ -44,6 +44,15 @@
 **Issue 為主、PR 為交付（一對多）**：進度由 issue 的 stage label 管理，PR 是決策和證據。一個 issue 可以經過多個 PR（spec PR、實作 PR、重做 PR），PR 關了不代表任務結束，issue 關了才是。Stage 由 bot 依 GitHub 事件自動更新，agent 不碰 label；使用者想看進度永遠看 issue stage，不會出現兩個 PR 狀態矛盾。
 
 派工原則：Claude Code 與 agy 是同級開發 worker，**依 token 額度誰夠派誰**；額度都夠時看任務類型（前端/視覺偏 agy、長任務偏 Claude Code）。Codex 保留 review 角色以確保與開發者不同模型；Codex 額度見底時，由未參與該任務開發的那家代打 review。
+
+### 2.1 部署落點與既有架構（2026-12-22 經 firstsun-mcp 驗證）
+
+- **部署落點：heavendev01 是主要開發機**，bot 與 agent session 直接跑在 heavendev01，不另外開 VM；agent CLI 的登入與工具鏈都在該機。
+- **firstsun-mcp 聚合**（infra/工作，與個人生活用的 yao-mcp 分開）：anas-mcp（analytics：GA4/GSC/Bing/Clarity）、gitea-mcp（自架 Gitea，唯讀）、grafana-mcp、windmill-mcp（workspaces：admins / general / infra）。
+- **監控平台**：VictoriaMetrics 中央儲存（arm-us-01）+ 3 個 vmagent 分散收集（amd-01 / arm-us-01 / nas-01）+ Loki 日誌；Grafana 有 8 個 dashboard folder（Availability & Alerts、Hosts & Hardware、Docker & Containers、Network & Proxies、Databases & Cache、Websites & Applications、Monitoring Platform、Shared Panels）。設計哲學：缺資料顯示 NO DATA / UNKNOWN，絕不顯示成健康的假 0——與 §7.0「證據才是真相」同一原則。
+- **Tracker 雙軌**：GitHub + 自架 Gitea 並存。Provider 抽象層把兩邊的 webhook 事件正規化成同一種內部格式，bot 核心不分 tracker；Gitea 也有 webhook，格式類似。
+- **監控融入**：bot 指標（額度用量、session 成功率、來回輪次）進 VictoriaMetrics，dashboard 加進 Grafana 的 Availability & Alerts folder，不另做監控頁；缺資料同樣顯示 NO DATA，不顯示假 0。
+- **Windmill 評估項**：bot 骨幹有兩個候選——Windmill flow（webhook trigger、派工、狀態記錄現成，infra workspace 已在跑）vs 自寫 Node daemon。Vertical slice 動工前決定；無論選哪個，agent session 執行都在 heavendev01。
 
 ---
 
@@ -166,10 +175,16 @@ openspec/
 | 可 merge 通知 | 大可愛 → 使用者 | 是（決策點） |
 | 額度/預算警告 | 大可愛彙總進晨間簡報 | 否（除非全部額度見底導致停工） |
 
-### 5.3 安全邊界
+### 5.3 安全邊界與 webhook 入口設計
 
-- webhook 只認 GitHub 簽章（HMAC 驗證），派工只認使用者與大可愛。
-- VM 只有需要的 repo 權限；secret 走 env var / 既有 Infisical、Vaultwarden 管理，agent 碰不到 prod 憑證。
+- **入口走 Cloudflare Tunnel**：heavendev01 上的 cloudflared 主動 outbound 連到 Cloudflare，GitHub 打公開網址（如 `bot.firstsun.org/webhook`），Cloudflare 經既有通道轉入。機器不開任何 inbound port、不曝光 IP、防火牆不用開洞——服務不用「開放對外」，但 webhook 網址本質上公開可打，安全性靠驗證不靠藏匿。
+- **防線三層**：
+  1. **HMAC 簽章驗證（最重要）**：GitHub 用預設 secret 對 payload 簽章，bot 驗不過直接丟棄，偽造事件擋在這層。Gitea webhook 同理驗簽章。
+  2. **Cloudflare WAF**：限制路徑、rate limit、只允許 POST（多帳號 IaC 管理，加規則即可）。
+  3. **Bot 層**：只認自家 org/repo 的事件，其他一律忽略；事件只觸發派工檢查，不直接執行任何指令。
+- **webhook 入口不用 Cloudflare Access**：GitHub 伺服器無法過 Access 的登入驗證。Access 是給人/agent 用的（MCP 入口走 Access），webhook 是機器對機器靠簽章，兩條路分開。
+- 派工只認使用者與大可愛。
+- heavendev01 上 bot 只有需要的 repo 權限；secret 走 env var / 既有 Infisical、Vaultwarden 管理，agent 碰不到 prod 憑證。
 - repo 為 public，任何寫入內容不得含 secret；secret-scanning 把關沿用舊版設計。
 - 沒事件完全安靜：不巡邏、不排程掃描、不自己找事做。
 
@@ -408,6 +423,8 @@ Agent 的自願回報不可信——可能格式亂掉、做完沉默、或回�
 ## 10. Vertical Slice 實作順序
 
 沿用舊版可沿用部分：provider 抽象（tracker / agent / orchestrator，orchestrator 只呼叫介面）、狀態機骨架、worktree 隔離、一任務一 branch、`Closes #N`、self-hosted Node service（Node 24 + pnpm 12.14.0，修正 init.sh 的 npm 不一致，順便解 issue #4）。
+
+部署落點 heavendev01（§2.1）。動工前先決定 bot 骨幹：Windmill flow vs 自寫 Node daemon（§2.1 評估項）；若選 Windmill，scaffold 範圍縮小為 session 執行 wrapper 與格式驗證。監控指標從第一條 slice 就進 VictoriaMetrics（§2.1）。
 
 ### 第 0 步：規格落地（文件，成本最低）
 
