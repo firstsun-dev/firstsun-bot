@@ -54,6 +54,21 @@
 - **監控融入**：bot 指標（額度用量、session 成功率、來回輪次）進 VictoriaMetrics，dashboard 加進 Grafana 的 Availability & Alerts folder，不另做監控頁；缺資料同樣顯示 NO DATA，不顯示假 0。
 - **Windmill 評估項**：bot 骨幹有兩個候選——Windmill flow（webhook trigger、派工、狀態記錄現成，infra workspace 已在跑）vs 自寫 Node daemon。Vertical slice 動工前決定；無論選哪個，agent session 執行都在 heavendev01。
 
+### 2.2 為什麼不用雲端 agent（2026-12-22 評估後決定）
+
+評估過三條現成雲端路：GitHub Copilot Agent HQ（Copilot / Claude / Codex 在 GitHub 內 assign issue 開 PR）、Claude Code GitHub Action（`@claude` 或事件觸發，跑 GitHub Actions runner，可用訂閱 OAuth token）、Codex Cloud + `@codex review`（可用 ChatGPT 訂閱）。三者都能做到事件自動觸發（label / assign / PR 開出），不用使用者自己 `@`，模型、輪次上限、工具 allowlist、prompt 也都能在 workflow 設定。**結論：不用雲端，維持 heavendev01 本地 bot + 大可愛當大腦。** 使用者原話：「我反而覺得雲端設定麻煩，還會被綁定。」
+
+不用雲端的理由：
+
+- **設定量乘以 repo 數**：每個 repo 都要裝 GitHub App、放 workflow 檔、管 token secret；firstsun-dev 有 33 個 repo，就是 33 份要維護的設定。本地 bot 只設定一次，涵蓋所有 repo。
+- **綁定**：workflow 格式、觸發方式、額度算法都由 GitHub 決定，平台改版就得跟著改；本地 bot 的流程規則（3 輪上限、預算、格式驗證、blocked 裁決）寫在自己的 code 裡，想改就改。
+- **Credential 進雲端**：雲端 session 跑在 GitHub runner 上，code 與注入的 secret 在執行期間存在於第三方環境。就算只給測試憑證、prod 憑證永遠不進雲端，仍要做憑證分級與輪替，敏感 repo（如 infra-config）還得排除在外，形成兩套流程。本地跑憑證不出門，Infisical / Vaultwarden 與本機登入狀態現成可用。
+- **Gitea 用不了**：自架 Gitea 沒有這些雲端整合，雲端方案等於 GitHub、Gitea 兩套流程；本地 bot 用 provider 抽象，兩邊同一套。
+- **agy 進不去**：Antigravity 沒有 GitHub App 整合，雲端方案用不到 agy；本地 Claude Code / agy / Codex 三家都能跑，額度池統一調度。
+- **不用多買訂閱**：Copilot 方案要另外付費；本地直接用現有 Claude / ChatGPT 訂閱登入，不買 API、不用 Copilot。
+
+代價與取捨：本地要自己寫 bot 並維護，但範圍已縮小——**大腦是大可愛**（跟使用者討論需求、開票、寫 spec、推進 stage、彙總 blocked 與進度），bot 只做執行器（票狀態變化 → 開 session → 收結構化結果 → 寫回 PR / issue），加上控制層。票（issue）是三方唯一的溝通介面：大可愛開票並推進狀態，bot 看票做事，使用者只核准 spec 與 merge。之後若雲端方案的設定成本或綁定問題消失，再重新評估；在此之前不重複討論。
+
 ---
 
 ## 3. 流程（文字版流程圖）
@@ -305,6 +320,26 @@ Agent 的自願回報不可信——可能格式亂掉、做完沉默、或回�
 - PR 描述必須含 `Closes #N` closing keyword，merge 自動關 issue。
 - 實作 PR 開出後 bot 用 API 驗證 Development 關聯存在；缺失自動修復（補 PR 描述 `Closes #N`），不信任 agent 有寫。
 - 關聯缺失會讓 issue 看不到交付、merge 不自動關、bot 查不到交付位置——所以驗證是 bot 的責任，不是 agent 的自覺。
+
+### 7.8 執行層：官方 CLI 內建閘門（bot 不實作 agent loop）
+
+限制機制不用自己發明，官方 CLI 的 headless 模式內建。Bot **不實作 agent loop**——理由來自 OpenHands 經驗：自寫 harness（OpenHands / SWE-agent 類）每步重送全部歷史、輸出不修剪、無預算閘門，token 燒得兇；且 harness 要接 API 按 token 付費，使用者不買 API，額度在訂閱裡，只有官方 CLI 吃得到訂閱額度，loop 也是原廠優化過的。
+
+Bot 只做三件事：**組 prompt 和 flag、spawn session 收 JSON、累計額度判斷下一手**。最燒錢最難寫的 loop 層不自己寫。
+
+Claude Code headless（`claude -p`）內建閘門與本規格控制層的對應：
+
+| 官方 flag | 用途 | 對應本規格 |
+|---|---|---|
+| `--max-budget-usd` | 單次 session 花費上限，到了就停；訂閱制下美元數字是估算值，仍可當煞車控制單次任務吃掉的額度池 | §7.2 Token 預算（任務分級預算直接落成這個 flag） |
+| `--max-turns` | 單次 session 輪次上限 | §7.1 Loop 上限（單 session 層；開發↔review 3 輪由 bot 計數） |
+| `--model` | 模型分級，簡單任務用便宜模型 | §6.2 選 worker / 額度調度 |
+| `--allowedTools` / `--tools` | 工具 allowlist，限制 session 能用的工具與指令 | §7.5 危險動作、§9 Allowlist 範本 |
+| `--output-format json` | 結案結構化 JSON，含 `session_id`、用量、`total_cost_usd` | §8.2 結案回報的格式基礎，再加偏離說明欄位；用量欄位餵 §6.1 額度表累計 |
+| `--resume <session_id>` | 同一 session 續用 | §7.3 Session 重用（修正來回只餵新意見 + diff） |
+| `--strict-mcp-config` | 只載入指定 MCP，不把整台機器的工具定義塞進 context | §7.2 Context 節制 |
+
+Codex 與 agy 也有類似 headless 模式與限制 flag，實作時逐家對齊同一組控制（預算、輪次、模型、工具範圍、結構化輸出、session 續用）；哪家缺哪個閘門，bot 在 wrapper 層補（例如超時 watchdog、用量事後累計），補不了的寫進派工規則避開。
 
 ---
 
