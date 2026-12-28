@@ -35,10 +35,16 @@ Draft PR description, commits, checks and review comments before editing.
 ## Verification and Definition of Done
 
 ```bash
-./init.sh   # npm run lint, build, test
+./init.sh           # prepare the environment only; it verifies nothing
+./init.sh --check   # read-only structure and readiness report
+./init.sh --verify  # lint; --verify test runs the tests
+./init.sh --full    # every gate: lint, test, build
 ```
 
-There is no `package.json` yet, so this is NOT RUN until #1 scaffolds the project.
+There is no `package.json` yet, so `--verify` and `--full` report NOT RUN (exit 3, not a success) until #1
+scaffolds the project. The script implements the
+[Harness Standard 1.0](https://github.com/firstsun-dev/.github/blob/d8d40c9e29e72b8b50c571ceae70082840797858/standards/harness/SPEC.md);
+edit only its repository section, above the `# >>>` line.
 
 The PR records each check as PASS, FAIL, SKIP or NOT RUN (with the reason). Never call a failure
 pre-existing without reproducing it on the base branch.
